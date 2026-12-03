@@ -36,7 +36,8 @@ Postgres means writing a new adapter. The use cases don't change.
 | Cache penetration | Missing entities are cached with a short-TTL "miss" marker. |
 | Invalidation | Writes commit to the DB first, then delete the item key. List caches are versioned (`products:list:v<N>:…`): one `INCR` invalidates every page without `SCAN`/`KEYS`. |
 | Safe locks | Each lock carries a token, and a Lua script releases it only if the token matches, so a replica can't free a lock someone else holds. |
-| Redis outage | The cache degrades to direct DB reads, and the rate limiter fails open. Requests keep working. |
+| Redis outage | The cache degrades to direct DB reads, and the rate limiter fails open. A circuit breaker skips Redis entirely while it is down, so only the first ~1.5 s request pays a timeout. |
+| Database outage | asyncpg connect/query timeouts (5 s / 10 s) instead of the 60 s default. Connectivity errors return **503** with `Retry-After`. |
 | Rate limiting | A fixed-window counter in Redis, shared across replicas and keyed by the client IP from `X-Forwarded-For`. |
 | Migrations | A one-shot `migrate` job runs Alembic once, before any replica starts. |
 | Observability | JSON logs with `instance` and `request_id`. `X-Request-ID` is propagated and `X-Instance-ID` is added to every response. |
@@ -61,6 +62,16 @@ cp .env.example .env                 # point to your Postgres/Redis
 uv run alembic upgrade head
 uv run uvicorn app.main:app --reload
 ```
+
+## Troubleshooting "connection timed out"
+
+Every network call has a timeout set below nginx's 30 s read timeout, so a request
+returns an error rather than hanging. If you still see timeouts:
+
+- `curl localhost:8000/health/ready` reports which dependency is down (it answers within ~2 s).
+- **Running the app on the host?** Use `localhost` in `DATABASE_URL`/`REDIS_URL`. Compose publishes 5432 and 6379.
+- **Running in compose?** Use the service names (`postgres`, `redis`), never `localhost`.
+- Timeouts are configurable; see the `*_TIMEOUT_SECONDS` settings in `.env.example`.
 
 ## Tests
 

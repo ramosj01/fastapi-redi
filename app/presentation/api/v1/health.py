@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import APIRouter, Response, status
 
 from app.presentation.api.dependencies import ContainerDep
@@ -14,10 +16,8 @@ async def liveness(container: ContainerDep) -> dict:
 @router.get("/ready")
 async def readiness(container: ContainerDep, response: Response) -> dict:
     """Dependencies reachable. Used by the load balancer to route traffic."""
-    checks = {
-        "redis": await container.check_redis(),
-        "database": await container.check_database(),
-    }
+    redis_ok, db_ok = await asyncio.gather(container.check_redis(), container.check_database())
+    checks = {"redis": redis_ok, "database": db_ok}
     ready = all(checks.values())
     if not ready:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE

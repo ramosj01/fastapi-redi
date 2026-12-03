@@ -1,10 +1,22 @@
 from types import TracebackType
 from typing import Self
 
+from sqlalchemy import exc as sa_exc
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.application.exceptions import DependencyUnavailableError
 from app.infrastructure.db.repositories.sqlalchemy_product_repository import (
     SqlAlchemyProductRepository,
+)
+
+# Connectivity failures (not bad queries/constraint violations).
+_UNAVAILABLE = (
+    sa_exc.OperationalError,
+    sa_exc.InterfaceError,
+    sa_exc.TimeoutError,  # pool exhausted
+    TimeoutError,  # asyncpg connect/command timeout
+    ConnectionError,
+    OSError,
 )
 
 
@@ -29,9 +41,13 @@ class SqlAlchemyUnitOfWork:
         assert self._session is not None
         try:
             await self._session.rollback()
-        finally:
             await self._session.close()
+        except _UNAVAILABLE:
+            pass  # connection already broken; nothing to roll back
+        finally:
             self._session = None
+        if isinstance(exc, _UNAVAILABLE):
+            raise DependencyUnavailableError("database") from exc
 
     async def commit(self) -> None:
         assert self._session is not None

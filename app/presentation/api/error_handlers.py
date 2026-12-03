@@ -1,6 +1,7 @@
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
+from app.application.exceptions import DependencyUnavailableError
 from app.domain.exceptions import ConflictError, DomainError, EntityNotFoundError, ValidationError
 
 
@@ -21,6 +22,14 @@ def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ValidationError)
     async def _invalid(_: Request, exc: ValidationError) -> JSONResponse:
         return _resp(status.HTTP_422_UNPROCESSABLE_CONTENT, exc)
+
+    @app.exception_handler(DependencyUnavailableError)
+    async def _unavailable(_: Request, exc: DependencyUnavailableError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": str(exc)},
+            headers={"Retry-After": "5"},
+        )
 
     @app.exception_handler(DomainError)
     async def _domain(_: Request, exc: DomainError) -> JSONResponse:

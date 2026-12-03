@@ -8,6 +8,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.application.interfaces.cache import JSONValue, Loader
+from app.infrastructure.cache.circuit_breaker import CircuitBreaker
 from app.infrastructure.cache.redis_lock import RedisLock
 
 logger = logging.getLogger(__name__)
@@ -22,7 +23,9 @@ class RedisCache:
     * ``get_or_set`` uses a distributed lock so that on a miss only ONE replica
       hits the database (cache-stampede protection); others wait for the value.
     * Misses are negatively cached for a short TTL (cache-penetration protection).
-    * Redis outages degrade to direct loads instead of failing requests.
+    * Redis outages degrade to direct loads instead of failing requests, and a
+      circuit breaker skips Redis entirely while it is down, so requests don't
+      each pay a timeout.
     """
 
     def __init__(
@@ -35,8 +38,10 @@ class RedisCache:
         lock_wait: float = 2.0,
         negative_ttl: int = 10,
         poll_interval: float = 0.05,
+        breaker: CircuitBreaker | None = None,
     ) -> None:
         self._redis = redis
+        self._breaker = breaker or CircuitBreaker()
         self._prefix = prefix
         self._ttl = default_ttl
         self._lock_timeout = lock_timeout
@@ -48,7 +53,7 @@ class RedisCache:
         return f"{self._prefix}:{key}"
 
     async def _get_raw(self, key: str) -> str | None:
-        return await self._redis.get(self._k(key))
+        return await self._breaker.call(lambda: self._redis.get(self._k(key)))
 
     @staticmethod
     def _decode(raw: str) -> Any:
@@ -66,7 +71,10 @@ class RedisCache:
 
     async def set(self, key: str, value: JSONValue, ttl: int | None = None) -> None:
         try:
-            await self._redis.set(self._k(key), json.dumps(value), ex=ttl or self._ttl)
+            data = json.dumps(value)
+            await self._breaker.call(
+                lambda: self._redis.set(self._k(key), data, ex=ttl or self._ttl)
+            )
         except RedisError:
             logger.warning("cache set failed", exc_info=True)
 
@@ -74,13 +82,14 @@ class RedisCache:
         if not keys:
             return
         try:
-            await self._redis.delete(*(self._k(k) for k in keys))
+            full = [self._k(k) for k in keys]
+            await self._breaker.call(lambda: self._redis.delete(*full))
         except RedisError:
             logger.error("cache delete failed; entries may be stale until TTL", exc_info=True)
 
     async def get_version(self, namespace: str) -> int:
         try:
-            v = await self._redis.get(self._k(f"{namespace}:version"))
+            v = await self._breaker.call(lambda: self._redis.get(self._k(f"{namespace}:version")))
         except RedisError:
             logger.warning("cache version read failed", exc_info=True)
             return 0
@@ -88,7 +97,9 @@ class RedisCache:
 
     async def bump_version(self, namespace: str) -> int:
         try:
-            return int(await self._redis.incr(self._k(f"{namespace}:version")))
+            return int(
+                await self._breaker.call(lambda: self._redis.incr(self._k(f"{namespace}:version")))
+            )
         except RedisError:
             logger.error("cache version bump failed", exc_info=True)
             return 0
@@ -107,7 +118,7 @@ class RedisCache:
 
         lock = RedisLock(self._redis, self._k(f"lock:{key}"), timeout=self._lock_timeout, wait=0)
         try:
-            acquired = await lock.acquire(blocking=False)
+            acquired = await self._breaker.call(lambda: lock.acquire(blocking=False))
         except RedisError:
             return await loader()
 
@@ -122,7 +133,7 @@ class RedisCache:
                 return value
             finally:
                 try:
-                    await lock.release()
+                    await self._breaker.call(lock.release)
                 except RedisError:
                     logger.warning("lock release failed", exc_info=True)
 
@@ -141,8 +152,9 @@ class RedisCache:
     async def _store(self, key: str, value: JSONValue | None, ttl: int | None) -> None:
         try:
             if value is None:
-                await self._redis.set(self._k(key), _MISS_MARKER, ex=self._negative_ttl)
+                data, ex = _MISS_MARKER, self._negative_ttl
             else:
-                await self._redis.set(self._k(key), json.dumps(value), ex=ttl or self._ttl)
+                data, ex = json.dumps(value), ttl or self._ttl
+            await self._breaker.call(lambda: self._redis.set(self._k(key), data, ex=ex))
         except RedisError:
             logger.warning("cache store failed", exc_info=True)

@@ -10,6 +10,8 @@ services:
       POSTGRES_USER: app
       POSTGRES_PASSWORD: app
       POSTGRES_DB: app
+    # Published so the app can also be run on the host against these services.
+    ports: ["5432:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U app"]
@@ -19,6 +21,7 @@ services:
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru", "--appendonly", "yes"]
+    ports: ["6379:6379"]
     volumes: [redisdata:/data]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -43,10 +46,11 @@ services:
       redis: {condition: service_healthy}
 
   lb:
-    image: nginx:1.27-alpine
+    image: nginx:1.28.0-alpine   # >= 1.27.3 needed for "server ... resolve"
     ports: ["8000:80"]
     volumes: ["./deploy/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro"]
-    depends_on: [api]
+    depends_on:
+      api: {condition: service_healthy}
 
 volumes:
   pgdata:
